@@ -1,0 +1,80 @@
+name: build-and-sync
+
+# 每周同步上游 LibreSpark/LibreTV，合并本地补丁后跑测试门禁，
+# 通过才构建并推送 ghcr.io/maxtung614/libretv。
+# 合并冲突或测试失败时不推送镜像，旧镜像继续运行。
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: build-and-sync
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream https://github.com/LibreSpark/LibreTV.git || true
+          git fetch upstream main
+          before="$(git rev-parse HEAD)"
+          git merge --no-edit upstream/main
+          if [ "$(git rev-parse HEAD)" != "$before" ]; then
+            rm -rf .github/workflows
+            git checkout "$before" -- .github/workflows
+            git add -A .github/workflows
+            if ! git diff --cached --quiet; then
+              git commit --amend --no-edit
+            fi
+            git push origin HEAD:main
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Test gate
+        run: npx vitest run src/lib/query-convert.test.ts src/lib/cms-parser.test.ts
+
+      - name: Read version
+        id: ver
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/maxtung614/libretv:latest
+            ghcr.io/maxtung614/libretv:${{ steps.ver.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/MaxTung614/LibreTV
