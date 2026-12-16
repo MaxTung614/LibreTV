@@ -15,6 +15,8 @@ export interface SearchResultItem {
   sourceName: string;
   vodId: string;
   name: string;
+  /** 英文名/别名（vod_en + vod_sub），仅用于搜索相关性匹配 */
+  alias?: string;
   pic?: string;
   typeName?: string;
   year?: string;

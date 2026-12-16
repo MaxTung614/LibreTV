@@ -40,6 +40,9 @@ export function parseSearchList(
       sourceName: source.name,
       vodId: String(vod.vod_id ?? ''),
       name: String(vod.vod_name ?? ''),
+      alias: [vod.vod_en, vod.vod_sub]
+        .filter((v): v is string => typeof v === 'string' && v.trim() !== '')
+        .join(' ') || undefined,
       pic: typeof vod.vod_pic === 'string' ? vod.vod_pic : undefined,
       typeName: typeof vod.type_name === 'string' ? vod.type_name : undefined,
       year: typeof vod.vod_year === 'string' ? vod.vod_year : undefined,
@@ -285,8 +288,11 @@ export function isRelevant(name: string, wd: string): boolean {
 }
 
 /** 丢弃无关结果；即使全部不相关，也不能返回源站的原始目录。 */
-export function filterRelevantResults<T extends { name?: string }>(items: T[], wd: string): T[] {
+export function filterRelevantResults<T extends { name?: string; alias?: string }>(items: T[], wd: string): T[] {
   const query = prepareQuery(wd);
   if (!query) return items;
-  return items.filter((item) => isRelevantPrepared(item.name || '', query));
+  // 英文搜索时片名是中文，靠 vod_en/vod_sub 别名命中
+  return items.filter(
+    (item) => isRelevantPrepared(item.name || '', query) || (item.alias ? isRelevantPrepared(item.alias, query) : false)
+  );
 }
