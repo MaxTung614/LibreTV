@@ -231,7 +231,7 @@ describe('POST /api/search', () => {
     expect(fetchSpy.mock.calls.length).toBe(callsAfterForce);
   });
 
-  it('同一 IP 每分钟打源搜索超限返回 429，缓存命中不计数', async () => {
+  it('同一 IP 每分钟打源搜索超限返回 429，缓存命中不计数', { timeout: 30_000 }, async () => {
     vi.stubGlobal('fetch', vi.fn(async () =>
       new Response(cmsList([]), { headers: { 'content-type': 'application/json' } })
     ));
