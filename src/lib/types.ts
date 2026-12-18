@@ -105,12 +105,16 @@ export interface QualityProbeResult {
 export interface SearchResponse {
   list: SearchResultItem[];
   failures: { sourceKey: string; error: string; timedOut?: boolean }[];
+  /** 服务端缓存写入时间（epoch ms）；前端据此显示「缓存于 X 分钟前」 */
+  cachedAt?: number;
+  /** 本次响应是否来自服务端搜索缓存（未打片源） */
+  fromCache?: boolean;
 }
 
 /** /api/search?stream=1 的 NDJSON 事件：逐源推送 + 最终聚合 */
 export type SearchStreamEvent =
   | ({ type: 'source' } & SourceSearchOutcome)
-  | { type: 'done'; list: SearchResultItem[]; failures: SearchResponse['failures'] };
+  | { type: 'done'; list: SearchResultItem[]; failures: SearchResponse['failures']; cachedAt?: number; fromCache?: boolean };
 
 export interface DoubanResponse {
   items: DoubanItem[];

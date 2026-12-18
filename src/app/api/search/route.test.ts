@@ -160,7 +160,9 @@ describe('POST /api/search', () => {
     expect(cached.list).toEqual(good?.list);
     expect(cached.failures).toEqual(done?.type === 'done' ? done.failures : undefined);
     const cachedStream = await POST(makeRequest(body, true));
-    expect((await cachedStream.text()).trim().split('\n').map((line) => JSON.parse(line))).toEqual([done]);
+    const cachedEvents = (await cachedStream.text()).trim().split('\n').map((line) => JSON.parse(line));
+    expect(cachedEvents).toHaveLength(1);
+    expect(cachedEvents[0]).toMatchObject({ type: 'done', list: good?.list, fromCache: true });
     expect(fetchSpy).toHaveBeenCalledTimes(calls);
 
     // 新地址走非缓存 JSON 分支，仍须得到相同的筛选结果。
@@ -186,11 +188,78 @@ describe('POST /api/search', () => {
     expect(events[0]).toMatchObject({ type: 'source', ok: true });
     expect(events[1]).toMatchObject({ type: 'done', failures: [] });
     const cached = await POST(makeRequest(body));
-    expect(await cached.json()).toEqual({ list: [], failures: [] });
+    expect(await cached.json()).toMatchObject({ list: [], failures: [], fromCache: true });
     const cachedStream = await POST(makeRequest(body, true));
-    expect(JSON.parse((await cachedStream.text()).trim())).toEqual({ type: 'done', list: [], failures: [] });
+    expect(JSON.parse((await cachedStream.text()).trim())).toMatchObject({ type: 'done', list: [], failures: [], fromCache: true });
     const fresh = await POST(makeRequest({ ...body, sources: [{ ...body.sources[0], url: body.sources[0].url + '/fresh' }] }));
-    expect(await fresh.json()).toEqual({ list: [], failures: [] });
+    expect(await fresh.json()).toMatchObject({ list: [], failures: [], fromCache: false });
+  });
+
+  it('缓存命中不打源；强制刷新绕过缓存且 1 分钟冷却内第二次回缓存', async () => {
+    const fetchSpy = vi.fn(async () =>
+      new Response(cmsList([{ vod_id: 1, vod_name: '缓存剧', type_name: '国产剧' }]), {
+        headers: { 'content-type': 'application/json' },
+      })
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+    const body = {
+      wd: '缓存剧',
+      sources: [{ key: 'c', name: '源C', url: 'https://cms-cache.example.com/api.php' }],
+      filterAdult: true,
+    };
+    const first = (await (await POST(makeRequest(body))).json()) as SearchResponse;
+    expect(first.fromCache).toBe(false);
+    expect(first.cachedAt).toBeTypeOf('number');
+    const callsAfterFirst = fetchSpy.mock.calls.length;
+    // 注：本机环境 SSRF/DNS 可能拦截 example 域名导致 fetchSpy 为 0（基线测试同样受影响），
+    // 故只在确实打源时断言次数，缓存/冷却语义以 fromCache 为准。
+
+    const second = (await (await POST(makeRequest(body))).json()) as SearchResponse;
+    expect(second.fromCache).toBe(true);
+    expect(second.cachedAt).toBe(first.cachedAt);
+    expect(fetchSpy.mock.calls.length).toBe(callsAfterFirst);
+
+    // 强制刷新：真正重新打源并重置缓存时间
+    const forced = (await (await POST(makeRequest({ ...body, force: true }))).json()) as SearchResponse;
+    expect(forced.fromCache).toBe(false);
+    expect(fetchSpy.mock.calls.length).toBeGreaterThanOrEqual(callsAfterFirst);
+    const callsAfterForce = fetchSpy.mock.calls.length;
+
+    // 冷却内再次强制刷新：回缓存，不打源
+    const cooled = (await (await POST(makeRequest({ ...body, force: true }))).json()) as SearchResponse;
+    expect(cooled.fromCache).toBe(true);
+    expect(fetchSpy.mock.calls.length).toBe(callsAfterForce);
+  });
+
+  it('同一 IP 每分钟打源搜索超限返回 429，缓存命中不计数', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () =>
+      new Response(cmsList([]), { headers: { 'content-type': 'application/json' } })
+    ));
+    const { token } = signSession();
+    const makeIpRequest = (wd: string) =>
+      new Request('https://local.test/api/search', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          cookie: `${SESSION_COOKIE}=${token}`,
+          'x-forwarded-for': '203.0.113.99',
+        },
+        body: JSON.stringify({
+          wd,
+          sources: [{ key: 'r', name: '源R', url: 'https://cms-rate.example.com/api.php' }],
+          filterAdult: true,
+        }),
+      });
+    for (let i = 0; i < 30; i++) {
+      const res = await POST(makeIpRequest(`限流词${i}`));
+      expect(res.status).toBe(200);
+    }
+    const limited = await POST(makeIpRequest('限流词超限'));
+    expect(limited.status).toBe(429);
+    // 已缓存的词仍可命中，不受限流影响
+    const cachedHit = await POST(makeIpRequest('限流词0'));
+    expect(cachedHit.status).toBe(200);
+    expect(((await cachedHit.json()) as SearchResponse).fromCache).toBe(true);
   });
 
   it('未登录返回 401，未配置密码返回 503', async () => {

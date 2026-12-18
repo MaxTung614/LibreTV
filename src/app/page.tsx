@@ -49,6 +49,8 @@ function HomeContent() {
   const [detailItem, setDetailItem] = useState<SearchResultItem | null>(null);
   /** 流式搜索中已结算的源（data 就绪前用于增量渲染） */
   const [streamedOutcomes, setStreamedOutcomes] = useState<SourceSearchOutcome[]>([]);
+  /** 下一次搜索是否强制刷新（绕过服务端 15 分钟缓存）；queryFn 消费后立即复位 */
+  const forceRefreshRef = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // URL 驱动搜索：?s= 变化时回填输入框
@@ -109,8 +111,11 @@ function HomeContent() {
         (s) => !isSourceDisabled({ sourceHealth: useAppStore.getState().sourceHealth }, s.key)
       );
       if (sources.length === 0) return { list: [], failures: [] };
+      const force = forceRefreshRef.current;
+      forceRefreshRef.current = false;
       return api.search(urlQuery.slice(0, 100), sources, yellowFilter, {
         signal,
+        force,
         // 逐源结算即更新：结果边搜边渲染，同时滚动健康度
         onSource: (outcome) => {
           setStreamedOutcomes((prev) => [...prev, outcome]);
@@ -126,7 +131,7 @@ function HomeContent() {
       });
     },
     enabled: Boolean(urlQuery) && querySources.length > 0,
-    // 5 分钟内从播放页返回时直接使用缓存，不重新搜索（服务端另有 60s 结果缓存兜底）
+    // 5 分钟内从播放页返回时直接使用缓存，不重新搜索（服务端另有 15 分钟结果缓存兜底）
     staleTime: 300_000,
   });
 
@@ -312,6 +317,25 @@ function HomeContent() {
                   )
                 )}
               </h2>
+              {searchQuery.data?.cachedAt && !isSearching && (
+                <div className="flex items-center gap-2 text-xs text-faint shrink-0">
+                  <span>
+                    {searchQuery.data.fromCache
+                      ? `缓存于 ${Math.max(0, Math.floor((Date.now() - searchQuery.data.cachedAt) / 60000))} 分钟前`
+                      : '刚刚更新'}
+                  </span>
+                  <button
+                    className="btn-ghost btn-sm"
+                    disabled={searchQuery.isFetching}
+                    onClick={() => {
+                      forceRefreshRef.current = true;
+                      void searchQuery.refetch();
+                    }}
+                  >
+                    刷新
+                  </button>
+                </div>
+              )}
             </div>
 
             {failures.length > 0 && (

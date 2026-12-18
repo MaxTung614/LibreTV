@@ -12,10 +12,53 @@ interface SearchBody {
   wd: string;
   sources: SourceConfig[];
   filterAdult?: boolean;
+  /** 强制刷新：绕过搜索缓存重新打片源（同一词 1 分钟冷却） */
+  force?: boolean;
 }
 
-/** 搜索结果短缓存：同一关键词 + 同一组源在 TTL 内直接返回（播放页返回搜索页等场景） */
-const SEARCH_CACHE_TTL = 60 * 1000;
+/**
+ * 搜索结果缓存：同一关键词 + 同一组源在 TTL 内直接返回，不再打片源。
+ * 只缓存搜索列表，详情/播放链接仍现取，避免失效链接被缓存放大。
+ */
+const SEARCH_CACHE_TTL = 15 * 60 * 1000;
+
+/** 强制刷新冷却：同一缓存键 1 分钟内只允许真正刷新一次，防狂点绕过缓存 */
+const FORCE_REFRESH_COOLDOWN_MS = 60 * 1000;
+const lastForceRefreshAt = new Map<string, number>();
+
+/** 打源限流：同一 IP 每分钟真正发起上游搜索的上限（缓存命中不计数） */
+const UPSTREAM_SEARCH_LIMIT_PER_MINUTE = 30;
+const upstreamSearchHits = new Map<string, number[]>();
+
+interface CachedSearch {
+  payload: SearchResponse;
+  cachedAt: number;
+}
+
+function clientIp(req: Request): string {
+  const forwarded = req.headers.get('x-forwarded-for');
+  if (forwarded) return forwarded.split(',')[0].trim() || 'unknown';
+  return req.headers.get('x-real-ip')?.trim() || 'unknown';
+}
+
+/** 记录一次打源搜索并判断是否超限；超限返回 true（不记录本次） */
+function upstreamSearchRateLimited(ip: string, now: number): boolean {
+  const windowStart = now - 60 * 1000;
+  const hits = (upstreamSearchHits.get(ip) || []).filter((t) => t > windowStart);
+  if (hits.length >= UPSTREAM_SEARCH_LIMIT_PER_MINUTE) {
+    upstreamSearchHits.set(ip, hits);
+    return true;
+  }
+  hits.push(now);
+  upstreamSearchHits.set(ip, hits);
+  // 防 Map 无界增长：条目过多时清掉已过期的 IP 记录
+  if (upstreamSearchHits.size > 1000) {
+    for (const [key, times] of upstreamSearchHits) {
+      if (times.every((t) => t <= windowStart)) upstreamSearchHits.delete(key);
+    }
+  }
+  return false;
+}
 
 /** 缓存键：wd + 成人过滤 + 排序后的源地址集合（直接用完整字符串，避免哈希碰撞串缓存） */
 function searchCacheKey(wd: string, sources: SourceConfig[], filterAdult: boolean): string {
@@ -212,24 +255,42 @@ export async function POST(req: Request) {
   const filterAdult = body.filterAdult !== false;
 
   const cacheKey = searchCacheKey(wd, sources, filterAdult);
-  const cached = getCache<SearchResponse>(cacheKey);
-  if (cached) {
+  const cached = getCache<CachedSearch>(cacheKey);
+  const now = Date.now();
+  // 强制刷新冷却内：直接回现有缓存，不打片源（无缓存时照常搜）
+  const forceCoolingDown =
+    body.force === true && now - (lastForceRefreshAt.get(cacheKey) || 0) < FORCE_REFRESH_COOLDOWN_MS;
+  if (cached && (body.force !== true || forceCoolingDown)) {
+    const payload: SearchResponse = { ...cached.payload, cachedAt: cached.cachedAt, fromCache: true };
     // 流式模式下缓存命中也要走 done 事件，客户端解析逻辑保持单一
     if (new URL(req.url).searchParams.get('stream') === '1') {
-      const event: SearchStreamEvent = { type: 'done', list: cached.list, failures: cached.failures };
+      const event: SearchStreamEvent = {
+        type: 'done',
+        list: payload.list,
+        failures: payload.failures,
+        cachedAt: payload.cachedAt,
+        fromCache: true,
+      };
       return new Response(JSON.stringify(event) + '\n', {
         headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' },
       });
     }
-    return NextResponse.json(cached);
+    return NextResponse.json(payload);
   }
+
+  // 走到这里必然真正打片源：先过限流，强制刷新则记下冷却起点
+  if (upstreamSearchRateLimited(clientIp(req), now)) {
+    return NextResponse.json({ error: '搜索太频繁，请稍后再试' }, { status: 429 });
+  }
+  if (body.force === true) lastForceRefreshAt.set(cacheKey, now);
 
   const isStream = new URL(req.url).searchParams.get('stream') === '1';
   if (!isStream) {
     const outcomes = await Promise.all(sources.map((source) => searchSource(source, wd)));
     const payload = aggregateOutcomes(outcomes, wd, filterAdult);
-    setCache(cacheKey, payload, SEARCH_CACHE_TTL);
-    return NextResponse.json(payload);
+    const cachedAt = Date.now();
+    setCache(cacheKey, { payload, cachedAt } satisfies CachedSearch, SEARCH_CACHE_TTL);
+    return NextResponse.json({ ...payload, cachedAt, fromCache: false });
   }
 
   const encoder = new TextEncoder();
@@ -258,8 +319,9 @@ export async function POST(req: Request) {
       );
 
       const payload = aggregateOutcomes(outcomes, wd, filterAdult);
-      setCache(cacheKey, payload, SEARCH_CACHE_TTL);
-      send({ type: 'done', list: payload.list, failures: payload.failures });
+      const cachedAt = Date.now();
+      setCache(cacheKey, { payload, cachedAt } satisfies CachedSearch, SEARCH_CACHE_TTL);
+      send({ type: 'done', list: payload.list, failures: payload.failures, cachedAt, fromCache: false });
       closed = true;
       try {
         controller.close();

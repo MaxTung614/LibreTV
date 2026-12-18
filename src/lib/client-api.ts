@@ -126,7 +126,7 @@ export const api = {
     wd: string,
     sources: SourceConfig[],
     filterAdult: boolean,
-    opts?: { signal?: AbortSignal; onSource?: (outcome: SourceSearchOutcome) => void }
+    opts?: { signal?: AbortSignal; onSource?: (outcome: SourceSearchOutcome) => void; force?: boolean }
   ): Promise<SearchResponse> => {
     const signal = opts?.signal;
     const onSource = opts?.onSource;
@@ -134,11 +134,11 @@ export const api = {
       return request<SearchResponse>('/api/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ wd, sources, filterAdult }),
+        body: JSON.stringify({ wd, sources, filterAdult, force: opts?.force === true }),
         signal,
       });
     }
-    return searchStream(wd, sources, filterAdult, onSource, signal);
+    return searchStream(wd, sources, filterAdult, onSource, signal, opts?.force === true);
   },
 
   detail: (id: string, source: SourceConfig, signal?: AbortSignal) => {
@@ -326,16 +326,25 @@ async function searchStream(
   sources: SourceConfig[],
   filterAdult: boolean,
   onSource: (outcome: SourceSearchOutcome) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  force = false
 ): Promise<SearchResponse> {
   const res = await fetch('/api/search?stream=1', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ wd, sources, filterAdult }),
+    body: JSON.stringify({ wd, sources, filterAdult, force }),
     signal,
   });
     throwForAuthStatus(res);
-    if (!res.ok || !res.body) throw new ApiError(`请求失败 (${res.status})`, res.status);
+    if (!res.ok || !res.body) {
+      // 限流等错误是 JSON 体，把服务端文案透传给用户而非笼统的「请求失败」
+      let msg = `请求失败 (${res.status})`;
+      try {
+        const data = (await res.clone().json()) as { error?: string };
+        if (data?.error) msg = data.error;
+      } catch { /* 忽略解析失败 */ }
+      throw new ApiError(msg, res.status);
+    }
 
     // done 事件缺失（流被截断）时退化为空结果，不让整次搜索报错
     let final: SearchResponse = { list: [], failures: [] };
@@ -343,7 +352,7 @@ async function searchStream(
       if (event.type === 'source') {
         onSource(event);
       } else if (event.type === 'done') {
-        final = { list: event.list, failures: event.failures };
+        final = { list: event.list, failures: event.failures, cachedAt: event.cachedAt, fromCache: event.fromCache };
       }
     });
     return final;
